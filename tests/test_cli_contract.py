@@ -218,6 +218,16 @@ class TestCliContract(unittest.TestCase):
             self.assertEqual(result["payload_root_sha256"], stamped.payload_root_sha256)
             self.assertTrue(result["verification_ok"])
 
+            rc, stdout, stderr = self._run_cli(
+                ["inspect", "--pack", str(stamped.zip_path), "--json", "--roots-only", "--max-zip-members", "1"]
+            )
+            self.assertEqual((rc, stderr), (1, ""))
+            limited = json.loads(stdout)
+            self.assertFalse(limited["ok"])
+            self.assertEqual(limited["error"]["type"], "VerificationError")
+            errors = limited["error"]["details"]["errors"]
+            self.assertTrue(any("zip member count exceeds cap" in error for error in errors), errors)
+
     def test_inspect_roots_only_without_json_is_usage_error(self) -> None:
         rc, stdout, stderr = self._run_cli(["inspect", "--pack", "/no/such/path", "--roots-only"])
 
@@ -746,14 +756,16 @@ class TestCliContract(unittest.TestCase):
         self.assertIn("--max-zip-members", proc.stdout)
 
     def test_inspect_rejects_negative_artifact_preview_as_usage_error(self) -> None:
-        rc, stdout, stderr = self._run_cli(
-            ["inspect", "--pack", "/no/such/path", "--artifact-preview", "-1", "--json"]
-        )
-        self.assertEqual(rc, 2)
-        self.assertEqual(stderr, "")
-        payload = json.loads(stdout)
-        self.assertEqual(payload["ok"], False)
-        self.assertIn("--artifact-preview must be >= 0", payload["error"]["message"])
+        for projection in ([], ["--roots-only"]):
+            with self.subTest(projection=projection):
+                rc, stdout, stderr = self._run_cli(
+                    ["inspect", "--pack", "/no/such/path", "--artifact-preview", "-1", "--json", *projection]
+                )
+                self.assertEqual(rc, 2)
+                self.assertEqual(stderr, "")
+                payload = json.loads(stdout)
+                self.assertEqual(payload["ok"], False)
+                self.assertIn("--artifact-preview must be >= 0", payload["error"]["message"])
 
     def test_human_inspect_failure_prints_detailed_verifier_errors(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

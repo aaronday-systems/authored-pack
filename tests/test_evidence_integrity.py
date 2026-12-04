@@ -30,6 +30,19 @@ class TestEvidenceIntegrity(unittest.TestCase):
         ok, errors = pack_module._verify_evidence_pair(bundle.parent, bundle, sidecar)
         self.assertTrue(ok, msg=errors)
 
+    def test_emitted_pack_receipt_and_evidence_use_public_v1_schemas(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            result = assemble_pack(input_dir=self._input(root), out_dir=root / "out", evidence_bundle=True)
+            self.assertIsNotNone(result.evidence_bundle_path)
+            with zipfile.ZipFile(result.evidence_bundle_path) as bundle:
+                for name, schema in (
+                    ("manifest.json", "authored.pack.v1"),
+                    ("receipt.json", "authored.receipt.v1"),
+                    ("evidence_manifest.json", "authored.evidence.v1"),
+                ):
+                    self.assertEqual(json.loads(bundle.read(name))["schema_version"], schema)
+
     def test_missing_or_stale_sidecar_is_repaired_on_reuse(self) -> None:
         for case in ("missing", "stale"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:

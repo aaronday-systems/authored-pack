@@ -86,8 +86,7 @@ class TestTuiAuditQuickWins(unittest.TestCase):
         joined = "\n".join(call[2] for call in stdscr.calls)
         self.assertEqual(result, "out")
         self.assertIn("Editing choose output folder", joined)
-        self.assertIn("Type a value. Enter saves. Esc cancels.", joined)
-        self.assertIn("Single q also cancels path prompts.", joined)
+        self.assertIn("Type, paste or drag a path. Enter saves. Esc or single q cancels.", joined)
 
     def test_prompt_str_curses_treats_single_q_as_cancel_for_path_prompts(self) -> None:
         m = self.m

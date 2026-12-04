@@ -4,6 +4,12 @@ All notable public-release changes to Authored Pack will be documented here.
 
 ## [Unreleased]
 
+## [0.2.7] - 2026-12-04
+
+- Recover staged source-bin inputs and verified pack backups after interrupted operations.
+- Preserve staged inputs when canceling assembly, wait for pending imports on quit, and reimport watched files after they change.
+- Use the emitted ZIP path in the demo and check the receiver examples against valid and damaged ZIPs.
+
 ## [0.2.6] - 2026-10-18
 
 ### Changed

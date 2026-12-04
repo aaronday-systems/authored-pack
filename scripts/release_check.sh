@@ -131,17 +131,20 @@ sdist_path="$(find "$dist_dir" -maxdepth 1 -type f -name '*.tar.gz' -print -quit
 }
 
 printf '\n==> inspect distribution contents\n'
-"$python_bin" - "$wheel_path" "$sdist_path" <<'PY'
+"$python_bin" - "$wheel_path" "$sdist_path" "$ROOT/pyproject.toml" <<'PY'
 from __future__ import annotations
 
 import sys
 import tarfile
+import tomllib
 import zipfile
 from email.parser import BytesParser
 from email.policy import default
 from pathlib import PurePosixPath
 
-wheel_path, sdist_path = sys.argv[1:]
+wheel_path, sdist_path, project_path = sys.argv[1:]
+with open(project_path, "rb") as project_file:
+    project_version = tomllib.load(project_file)["project"]["version"]
 with zipfile.ZipFile(wheel_path) as zf:
     wheel_names = set(zf.namelist())
     metadata_names = [name for name in wheel_names if name.endswith(".dist-info/METADATA")]
@@ -187,7 +190,7 @@ def validate_metadata(label, raw):
     metadata = BytesParser(policy=default).parsebytes(raw)
     expected = {
         "Name": "authored-pack",
-        "Version": "0.2.6",
+        "Version": project_version,
         "Requires-Python": ">=3.11",
         "License-Expression": "Apache-2.0",
     }

@@ -931,6 +931,23 @@ def _merge_receipt_extra_fields(receipt: Dict[str, object], extra_fields: Option
     receipt.update(dict(extra_fields))
 
 
+def _recover_replacement_directory(pack_dir: Path) -> None:
+    """A verified old pack wins when interruption left its public path absent."""
+    backup = pack_dir.parent / f".ap-reuse-backup-{pack_dir.name}"
+    if not backup.exists() and not backup.is_symlink():
+        return
+    if backup.is_symlink() or not backup.is_dir():
+        raise ValueError(f"invalid reuse recovery backup; preserved at {backup}")
+    result = verify_pack(backup)
+    if not result.ok or result.root_sha256 != pack_dir.name:
+        raise ValueError(f"reuse recovery backup failed verification; preserved at {backup}")
+    if pack_dir.exists() or pack_dir.is_symlink():
+        # A published candidate plus old backup is deliberately not guessed away.
+        # Leave both inspectable; no overwrite or deletion during restart.
+        raise FileExistsError(f"reuse recovery has both public pack and backup; inspect {pack_dir} and {backup}")
+    backup.rename(pack_dir)
+
+
 def _publish_replacement_directory(pack_dir: Path, candidate_dir: Path) -> None:
     backup_dir = pack_dir.parent / f".ap-reuse-backup-{pack_dir.name}"
     if backup_dir.exists():
@@ -1398,6 +1415,7 @@ def assemble_pack(
 
         pack_dir = _pack_dir_for_root(out_dir, root_sha)
         _require_contained_path(out_dir, pack_dir, label="content-addressed pack path")
+        _recover_replacement_directory(pack_dir)
         try:
             pack_stat = os.lstat(pack_dir)
         except FileNotFoundError:
