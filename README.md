@@ -58,6 +58,18 @@ Changing only `--notes` changes the pack root but not the payload root.
 
 `pack_root_sha256` is the SHA-256 of the manifest object's canonical JSON. It does not directly hash `receipt.json`, ZIP-container bytes, evidence bundles, source records, or seed files.
 
+## Verify a received ZIP
+
+From the directory containing `authored_pack.zip`, verify the ZIP, inspect the full result, or print the roots and verification status.
+
+```bash
+python3 -m authored_pack verify --pack authored_pack.zip
+python3 -m authored_pack inspect --pack authored_pack.zip --json
+python3 -m authored_pack inspect --pack authored_pack.zip --json --roots-only
+```
+
+If the payload fails verification, all three commands exit with an error. The JSON inspection commands report the reasons in `error.details.errors`.
+
 ## What Verification Means
 
 Verification checks the presented pack against its manifest. It does not establish authorship, timestamp truth, secrecy, or signed provenance.
@@ -89,6 +101,8 @@ Use the optional TUI to stage notes, photos, or other manual sources:
 python3 -B bin/authored_pack.py
 ```
 
+Press `P` on the Sources screen to paste or drag a path. Canceling assembly keeps your staged inputs for another attempt.
+
 It targets macOS and Linux terminals. Audio cues are best-effort.
 
 ### Consume a Source Bin
@@ -115,11 +129,12 @@ What remained was the useful part—deterministic assembly of a small artifact s
 
 ## Project
 
-Current release: [`v0.2.6`](https://github.com/aaronday-systems/authored-pack/releases/tag/v0.2.6).
+Current release: [`v0.2.7`](https://github.com/aaronday-systems/authored-pack/releases/tag/v0.2.7).
 
 Authored Pack is open source under the [Apache License 2.0](LICENSE).
 
 - [Contributing](CONTRIBUTING.md)
 - [Security policy](SECURITY.md)
 - [Canonical demo](docs/CANONICAL_DEMO.md)
-- [Release notes](docs/RELEASE_NOTES_v0.2.6.md)
+- [Release notes](docs/RELEASE_NOTES_v0.2.7.md)
+- [Design log](DESIGN_LOG.md)

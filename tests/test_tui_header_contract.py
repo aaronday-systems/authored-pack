@@ -44,3 +44,20 @@ def test_eps_package_version_is_semver() -> None:
     m = re.search(r'^__version__\s*=\s*"([^\"]+)"', source, flags=re.MULTILINE)
     assert m is not None
     assert SEMVER_RE.match(f"v{m.group(1)}")
+
+
+def test_calm_header_remains_legible_without_terminal_attributes() -> None:
+    from unittest.mock import patch
+
+    module = load_tui_module("authored_pack_calm_header")
+    state = module.AppState(theme=module.Theme(normal=0, reverse=0, header=0))
+    for width in (60, 79, 80):
+        with patch.object(module, "safe_addstr") as draw:
+            module._draw_header(None, state, width)
+        rows = [(call.args[1], call.args[2], call.args[3]) for call in draw.call_args_list]
+        assert [(y, x) for y, x, _ in rows] == [(0, 0), (1, 0), (2, 0)]
+        identity, status, divider = [line for _, _, line in rows]
+        assert all(len(line) == width and line.isascii() for _, _, line in rows)
+        assert module.APP_NAME in identity and identity.rstrip().endswith(module.EPS_TUI_VERSION)
+        assert "SCREEN:" in status and "NEXT:" in status
+        assert set(divider.strip()) == {"-", "+"}

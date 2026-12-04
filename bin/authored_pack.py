@@ -631,12 +631,11 @@ class AppState:
     # Use a stable, user-visible folder by default (inside the repo).
     drop_dir: Path = field(default_factory=lambda: _REPO_ROOT / "eps_drop")
     drop_seen: set[str] = field(default_factory=set)
+    drop_content_cache: Dict[str, Tuple[Tuple[int, ...], str]] = field(default_factory=dict)
     drop_last_count: int = 0
     drop_last_names: List[str] = field(default_factory=list)
     drop_flash_ticks: int = 0
     interaction_flash_ticks: int = 0
-    drop_paste_buf: str = ""
-    drop_paste_last_ns: int = 0
     drop_import_count: int = 0
     drop_last_msgs: List[str] = field(default_factory=list)
     drop_last_msgs_ticks: int = 0
@@ -1287,7 +1286,8 @@ def _apply_drop_actions_to_state(state: AppState, actions: Sequence[DropPrepared
         msgs.append(act.message)
         if act.success:
             if act.input_dir is not None:
-                state.last_input_dir = act.input_dir
+                if state.assemble_panel_draft is None:
+                    state.last_input_dir = act.input_dir
                 set_input_dir = True
             if act.source is not None:
                 state.authored_sources.append(act.source)
@@ -1301,11 +1301,11 @@ def _apply_drop_actions_to_state(state: AppState, actions: Sequence[DropPrepared
             _prefer_sources_input_mode(state)
         if set_input_dir:
             _set_current_lane(state, "folder")
-            state.assemble_config.input_mode = "folder"
-            state.assemble_config.input_path = str(state.last_input_dir or "")
-            if state.assemble_panel_draft is not None:
-                state.assemble_panel_draft.input_mode = "folder"
-                state.assemble_panel_draft.input_path = str(state.last_input_dir or "")
+            cfg = _assemble_panel_cfg(state)
+            cfg.input_mode = "folder"
+            cfg.input_path = str(next(act.input_dir for act in reversed(actions) if act.success and act.input_dir is not None))
+        if state.assemble_panel_draft is not None and (added_sources or set_input_dir):
+            msgs.insert(0, "Review input updated; Esc keeps active input. Imported sources stay staged in Sources.")
         if added_sources and _mix_ready_crossed(state, before=eligible_before):
             state.reward_ticks = max(state.reward_ticks, 18)
             msgs.append(f"Sources ready for seed: {len(_lockdown_eligible_sources(state.authored_sources))}/{state.entropy_min_sources}.")
@@ -1318,7 +1318,6 @@ def _start_drop_worker_if_idle(state: AppState) -> None:
         return
     req = state.drop_pending_requests.pop(0)
     state.drop_worker_busy = True
-    state.status = "Importing drop items..."
 
     def _worker() -> None:
         actions: List[DropPreparedAction]
@@ -1372,8 +1371,6 @@ def _drain_drop_results(state: AppState) -> None:
                 state.drop_pending_seen.discard(str(act.seen_key))
         changed = True
         state.drop_worker_busy = False
-    if changed and not state.drop_pending_requests:
-        state.status = "Ready."
     _start_drop_worker_if_idle(state)
 
 
@@ -1435,72 +1432,6 @@ def _apply_drop_feedback(state: AppState, msgs: Sequence[str], *, play_sfx: bool
     return ok
 
 
-def _dropzone_preview(state: AppState, *, width: int, height: int) -> List[str]:
-    d = state.drop_dir
-    have = len(state.drop_seen)
-    lines: List[str] = []
-    lines.append("DROP ZONE // drag in files and folders")
-    lines.append("")
-    lines.append("Use this when you do not want to type paths.")
-    lines.append("")
-    lines.append("1) Terminal drag-drop / paste (best effort):")
-    lines.append("   Press Enter to open a big path field, then drag a folder/file into the terminal.")
-    lines.append("   Many terminals will paste the absolute path for you.")
-    lines.append("   Seven paths are processed per batch; watched-folder extras stay queued.")
-    lines.append("")
-    lines.append("2) Watched drop folder (deterministic):")
-    lines.append(f"   Drop items into: {_display_path(d.resolve() if d.exists() else d, max_len=max(24, width - 18))}")
-    lines.append("   Authored Pack will auto-detect new items and import them.")
-    lines.append(f"   Items currently in folder: {state.drop_last_count}")
-    if state.drop_last_names:
-        # Show a few to validate the user dropped into the right place.
-        sample = ", ".join(_shorten_middle(name, 18) for name in state.drop_last_names[:5])
-        lines.append(f"   Recent items: {sample}")
-    lines.append("")
-    lines.append("Auto-import rules:")
-    lines.append("- Dropped directory: sets default Assemble input dir")
-    lines.append("- Dropped image file: added as Authored Source (photo)")
-    lines.append("- Dropped .txt/.md: added as Authored Source (text)")
-    lines.append("")
-    if state.last_input_dir is not None:
-        lines.append(f"Current input dir: {_display_path(state.last_input_dir, max_len=max(24, width - 20))}")
-    lines.append(f"Drop imports this run: {state.drop_import_count}")
-    lines.append(f"Seen drop items this run: {have}")
-    if state.drop_deferred_count:
-        lines.append(f"Deferred watched items: {state.drop_deferred_count}")
-    if state.drop_paste_buf:
-        buf = state.drop_paste_buf.replace("\n", " ")[: max(0, width - 20)]
-        lines.append(f"Buffered paste: {buf}")
-    if state.drop_last_msgs and state.drop_last_msgs_ticks > 0:
-        lines.append("")
-        lines.append("Last import:")
-        for m in state.drop_last_msgs[:3]:
-            lines.append(f"- {m}")
-    lines.append("Tip: Up/Down moves. Enter opens path input. Esc backs out.")
-
-    # Draw a big landing box.
-    box_w = max(12, min(width - 2, 78))
-    box_h = max(6, min(height - len(lines) - 1, 12))
-    if box_h >= 6 and box_w >= 20:
-        lines.append("")
-        top = "+" + ("-" * (box_w - 2)) + "+"
-        mid = "|" + (" " * (box_w - 2)) + "|"
-        bot = "+" + ("-" * (box_w - 2)) + "+"
-        lines.append(top)
-        for _ in range(box_h - 2):
-            lines.append(mid)
-        lines.append(bot)
-        msg = "IMPORTED" if state.drop_flash_ticks > 0 else "DROP HERE (paste/drag)"
-        if len(msg) < box_w - 2:
-            pad = (box_w - 2 - len(msg)) // 2
-            msg_line = "|" + (" " * pad) + msg + (" " * (box_w - 2 - pad - len(msg))) + "|"
-            # Put message near the center.
-            insert_at = len(lines) - (box_h // 2) - 1
-            if 0 <= insert_at < len(lines):
-                lines[insert_at] = msg_line
-    return [ln[:width] for ln in lines[:height]]
-
-
 def _sources_dropzone_lines(state: AppState, *, width: int, detailed: bool) -> List[str]:
     """
     Compact drop-zone guidance for the Sources pane.
@@ -1508,17 +1439,17 @@ def _sources_dropzone_lines(state: AppState, *, width: int, detailed: bool) -> L
     d = state.drop_dir
     lines: List[str] = []
     if detailed:
-        lines.append("DROP ZONE // drop files and folders without typing paths")
-        lines.append("P or Enter opens import; watched folder auto-imports new items.")
+        lines.append("IMPORT // paste paths or use the watch folder")
+        lines.append("P or Enter: paste/drag paths into import.")
         lines.append(f"Watch folder: {_display_path(d.resolve() if d.exists() else d, max_len=max(24, width - 14))}")
         lines.append(f"Folder now has {state.drop_last_count} item(s). Imported this run: {state.drop_import_count}.")
-        lines.append("Folder -> Assemble input dir. Images/text -> staged sources.")
+        lines.append("Images and text become staged sources.")
         if state.drop_last_names:
             sample = ", ".join(_shorten_middle(name, 18) for name in state.drop_last_names[:4])
             lines.append(f"Recent drop items: {sample}")
         box_w = max(22, min(max(22, width - 2), 44))
         top = "+" + ("-" * (box_w - 2)) + "+"
-        msg = "IMPORTED" if state.drop_flash_ticks > 0 else "DROP FILES / FOLDERS HERE"
+        msg = "IMPORTED" if state.drop_flash_ticks > 0 else "DROP INTO WATCH FOLDER"
         pad = max(0, (box_w - 2 - len(msg)) // 2)
         msg_line = "|" + (" " * pad) + msg + (" " * max(0, box_w - 2 - pad - len(msg))) + "|"
         lines.extend([top, msg_line, top])
@@ -1533,6 +1464,31 @@ def _sources_dropzone_lines(state: AppState, *, width: int, detailed: bool) -> L
         for m in state.drop_last_msgs[:2]:
             lines.append(f"- {m}")
     return [ln[:width] for ln in lines]
+
+
+def _drop_content_key(path: Path, cache: Optional[Dict[str, Tuple[Tuple[int, ...], str]]] = None) -> str:
+    """A new version at the same landing path must be imported again."""
+    digest = hashlib.sha256()
+    paths = sorted(path.rglob("*")) if path.is_dir() and not path.is_symlink() else [path]
+    for item in paths:
+        digest.update(str(item.relative_to(path) if item != path else item.name).encode("utf-8"))
+        if item.is_symlink():
+            digest.update(os.readlink(item).encode("utf-8"))
+        elif item.is_file():
+            info = item.stat()
+            version = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            cached = cache.get(str(item)) if cache is not None else None
+            if cached is not None and cached[0] == version:
+                value = cached[1]
+            else:
+                value, _ = _sha256_hex_path(item)
+                if item.stat() != info:
+                    raise OSError("landing item changed while hashing")
+                if cache is not None:
+                    cache[str(item)] = (version, value)
+            digest.update(value.encode("ascii"))
+        digest.update(b"\0")
+    return f"{path.resolve()}:{digest.hexdigest()}"
 
 
 def _poll_drop_dir(state: AppState) -> None:
@@ -1564,9 +1520,9 @@ def _poll_drop_dir(state: AppState) -> None:
         if p.name in (".DS_Store",):
             continue
         try:
-            key = str(p.resolve())
-        except Exception:
-            key = str(p)
+            key = _drop_content_key(p, state.drop_content_cache)
+        except (OSError, ValueError):
+            continue  # An incomplete write is retried on the next poll.
         if key in state.drop_seen or key in state.drop_pending_seen:
             continue
         unseen_paths.append(str(p))
@@ -1933,11 +1889,9 @@ def _effective_assemble_input(state: AppState, cfg: Optional[AssembleConfig] = N
 
 def _prefer_sources_input_mode(state: AppState) -> None:
     _set_current_lane(state, "authored")
-    state.assemble_config.input_mode = "sources"
-    state.assemble_config.input_path = ""
-    if state.assemble_panel_draft is not None:
-        state.assemble_panel_draft.input_mode = "sources"
-        state.assemble_panel_draft.input_path = ""
+    cfg = _assemble_panel_cfg(state)
+    cfg.input_mode = "sources"
+    cfg.input_path = ""
 
 
 def _effective_assemble_output(state: AppState, cfg: Optional[AssembleConfig] = None) -> str:
@@ -3312,7 +3266,7 @@ def _authored_sources_preview(state: AppState, *, width: int, height: int) -> Li
     lines.append("")
     if not state.authored_sources:
         lines.append("RESULT: nothing is written yet. These items stage the next Assemble run.")
-        lines.append("NEXT: use T, Space, P, or the drop zone above to stage the first item.")
+        lines.append("NEXT: use T, Space, P, or the watch folder to stage the first item.")
         lines.append("ENTER: while empty, Enter opens import for dropped, pasted, or typed paths.")
         lines.append("ALT: skip this screen and assemble a normal folder from Start.")
         return lines[:height]
@@ -3601,7 +3555,7 @@ def _prompt_str_curses(stdscr, label: str, *, default: str = "", max_len: int = 
             safe_addstr(stdscr, title_y, 0, f"Editing {title}"[:cols].ljust(cols), curses.A_REVERSE | curses.A_BOLD)
             hint = "Type a value. Enter saves. Esc cancels. Ctrl-D clears. Ctrl-A/E move. Ctrl-U/W erase."
             if is_path_like:
-                hint = "Type a value. Enter saves. Esc cancels. Single q also cancels path prompts."
+                hint = "Type, paste or drag a path. Enter saves. Esc or single q cancels."
             safe_addstr(stdscr, hint_y, 0, hint[:cols].ljust(cols), curses.A_REVERSE)
             safe_addstr(stdscr, input_y, 0, prompt[:cols], curses.A_REVERSE)
             if visible_w > 0:
@@ -4769,6 +4723,12 @@ def handle_key(stdscr, state: AppState, ch: int) -> bool:
         state.status = "Ready."
         return True
     if ch in (ord("q"), ord("Q"), curses.KEY_EXIT):
+        # Workers only read source files. Finish applying their results before
+        # deciding what a quit would discard; never abandon an invisible import.
+        _drain_drop_results(state)
+        if state.drop_worker_busy or state.drop_pending_requests:
+            state.status = "Import pending; wait for imports to finish before quitting."
+            return True
         draft_changed = state.assemble_panel_draft is not None and state.assemble_panel_draft != state.assemble_config
         if state.authored_sources or draft_changed:
             details: List[str] = []
@@ -5016,20 +4976,6 @@ def run_tui(stdscr, *, insane: bool = False, godel_source: Optional[str] = None)
             if state.drop_last_msgs_ticks == 0:
                 state.drop_last_msgs = []
         _drain_drop_results(state)
-        # If the terminal receives a fast pasted path burst, auto-commit it after a short idle gap.
-        if state.drop_paste_buf and state.drop_paste_last_ns:
-            if (time.monotonic_ns() - int(state.drop_paste_last_ns)) > 300_000_000:  # 300ms
-                paths = _split_drop_payload(state.drop_paste_buf)
-                state.drop_paste_buf = ""
-                state.drop_paste_last_ns = 0
-                if paths:
-                    _queue_drop_paths(
-                        state,
-                        paths,
-                        play_sfx=bool(state.insane),
-                        apply_mode=_current_drop_apply_mode(state),
-                        max_apply=7,
-                    )
         # Poll the filesystem landing zone occasionally (not every tick) to stay cheap.
         if state.tick % 4 == 0:
             _poll_drop_dir(state)

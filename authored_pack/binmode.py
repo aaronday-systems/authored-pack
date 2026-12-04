@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 import secrets
 import shutil
 import time
@@ -103,6 +106,105 @@ def _unique_stage_name(stage_dir: Path, base_name: str) -> Path:
     return stage_dir / f"{stem}_{secrets.token_hex(4)}{suf}"
 
 
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _write_recovery(path: Path, record: dict) -> None:
+    temp = path.with_suffix(".tmp")
+    with temp.open("w", encoding="utf-8") as handle:
+        json.dump(record, handle, sort_keys=True)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temp, path)
+    fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _recover_interrupted_bin(source_bin: Path) -> None:
+    """Restore only journaled, byte-verified originals without replacing paths.
+
+    Unjournaled legacy stages and collisions remain intact and are reported.
+    This is also the ordinary consume-bin restart path; no separate daemon.
+    """
+    stage_root = source_bin / ".authored_pack_stage"
+    failed_root = source_bin / ".authored_pack_failed"
+    for root in (stage_root, failed_root):
+        if root.is_symlink():
+            raise BinRecoveryError(f"recovery path is a symlink; inspect manually: {root}")
+    for journal in sorted(stage_root.glob("*.recovery.json")):
+        try:
+            if journal.is_symlink():
+                raise ValueError("journal is a symlink")
+            record = json.loads(journal.read_text(encoding="utf-8"))
+            name = journal.name.removesuffix(".recovery.json")
+            if record["stage_name"] != name or Path(name).name != name:
+                raise ValueError("invalid stage identity")
+            pid = record.get("pid")
+            if pid:
+                try:
+                    os.kill(int(pid), 0)
+                except ProcessLookupError:
+                    pass
+                else:
+                    raise ValueError("consume process is still running")
+            locations = [stage_root / name, failed_root / name]
+            stages = [path for path in locations if path.exists() or path.is_symlink()]
+            if len(stages) > 1 or any(path.is_symlink() for path in stages):
+                raise ValueError("ambiguous staging directories")
+            stage = stages[0] if stages else locations[0]
+            for item in record["items"]:
+                rel = Path(item["source_relpath"])
+                if rel.is_absolute() or ".." in rel.parts or not rel.parts:
+                    raise ValueError("invalid original path")
+                src = source_bin / rel
+                if not src.resolve().is_relative_to(source_bin) or src.is_symlink():
+                    raise ValueError(f"original path escapes source bin: {src}")
+                filename = item["staged_name"]
+                if Path(filename).name != filename:
+                    raise ValueError("invalid staged path")
+                staged = stage / filename
+                if staged.is_symlink():
+                    raise ValueError(f"staged file is a symlink: {staged}")
+                if staged.exists():
+                    if _file_sha256(staged) != item["sha256"]:
+                        raise ValueError(f"staged bytes changed: {staged}")
+                    if src.exists():
+                        if src.samefile(staged):
+                            staged.unlink()  # A recovery link was published before interruption.
+                            continue
+                        raise ValueError(f"original path occupied; both copies kept: {src}")
+                    src.parent.mkdir(parents=True, exist_ok=True)
+                    # Exclusive hard-link publication cannot overwrite a collision.
+                    os.link(staged, src, follow_symlinks=False)
+                    staged.unlink()
+                elif src.is_file() and _file_sha256(src) == item["sha256"]:
+                    pass  # Not moved yet, or a previous recovery restored it.
+                elif record.get("published_pack"):
+                    pack = Path(record["published_pack"])
+                    from .pack import verify_pack
+                    if not verify_pack(pack).ok or _file_sha256(pack / "payload" / filename) != item["sha256"]:
+                        raise ValueError(f"missing original and no verified published copy: {src}")
+                else:
+                    raise ValueError(f"missing original and staged copy: {src}")
+            if stage.exists():
+                stage.rmdir()  # Unknown contents are never removed automatically.
+            journal.unlink()
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise BinRecoveryError(f"consume-bin recovery needs inspection at {journal}: {exc}") from exc
+    leftovers = [p for root in (stage_root, failed_root) if root.exists()
+                 for p in root.iterdir() if p.is_dir() or p.is_symlink() or p.name.endswith(".recovery.json")]
+    if leftovers:
+        raise BinRecoveryError("unreconciled consume-bin recovery paths (preserved): " + ", ".join(map(str, leftovers)))
+
+
 def consume_from_source_bin(
     *,
     source_bin: Path,
@@ -137,6 +239,7 @@ def consume_from_source_bin(
     if min_remaining < 0:
         raise ValueError(f"--min-remaining must be >= 0, got: {min_remaining}")
 
+    _recover_interrupted_bin(source_bin)
     candidates = list(
         _iter_source_bin_files(
             source_bin,
@@ -162,15 +265,36 @@ def consume_from_source_bin(
     stage_root = source_bin / ".authored_pack_stage"
     stage_root.mkdir(parents=True, exist_ok=True)
     stage_dir = stage_root / f"bin_{int(time.time())}_{secrets.token_hex(4)}"
-    stage_dir.mkdir(parents=True, exist_ok=False)
-
+    journal = stage_root / f"{stage_dir.name}.recovery.json"
+    try:
+        planned = [ConsumedItem(src_path=src, staged_path=stage_dir / f"{i:02d}__{src.name}")
+                   for i, src in enumerate(chosen, start=1)]
+        record = {"stage_name": stage_dir.name, "pid": os.getpid(), "items": [
+            {"source_relpath": str(item.src_path.relative_to(source_bin)),
+             "staged_name": item.staged_path.name, "sha256": _file_sha256(item.src_path)}
+            for item in planned]}
+        # Persist the full mapping before the first original leaves its path.
+        _write_recovery(journal, record)
+        # The journal is durable before the stage can exist, including hard exit.
+        stage_dir.mkdir(parents=True, exist_ok=False)
+    except BaseException:
+        # No original has moved yet. Only remove our own empty stage; never
+        # recursively remove unexpected contents or strand an unusable directory.
+        try:
+            stage_dir.rmdir()
+        except OSError:
+            pass
+        else:
+            journal.unlink(missing_ok=True)
+            journal.with_suffix(".tmp").unlink(missing_ok=True)
+        raise
     consumed: List[ConsumedItem] = []
-    cleanup_stage_dir = True
+    cleanup_stage_dir = False
     try:
         # Move files into a staging input_dir. assemble_pack will copy them into payload/.
         # After success we delete stage_dir, leaving only the pack copies (destructive/subtractive).
-        for i, src in enumerate(chosen, start=1):
-            dst = _unique_stage_name(stage_dir, f"{i:02d}__{src.name}")
+        for item in planned:
+            src, dst = item.src_path, item.staged_path
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(src), str(dst))
             consumed.append(ConsumedItem(src_path=src, staged_path=dst))
@@ -187,11 +311,17 @@ def consume_from_source_bin(
             write_seed_files=False,
             print_seed=False,
         )
+        record["published_pack"] = str(assembled.pack_dir)
+        record["pid"] = None
+        _write_recovery(journal, record)
+        cleanup_stage_dir = True
     except Exception as exc:
+        record["pid"] = None
+        _write_recovery(journal, record)
         # Recovery: put the staging tree back under a deterministic failure folder,
         # so a failed run does not silently destroy source material.
         cleanup_stage_dir = False
-        failed_root = source_bin / ".authored_pack_failed" / f"{int(time.time())}_{secrets.token_hex(4)}"
+        failed_root = source_bin / ".authored_pack_failed" / stage_dir.name
         preserved_path: Path = failed_root
         try:
             failed_root.parent.mkdir(parents=True, exist_ok=True)
@@ -209,10 +339,16 @@ def consume_from_source_bin(
         raise BinRecoveryError(
             f"consume-bin failed; preserved staged files at {preserved_path}: {exc}"
         ) from exc
+    except BaseException:
+        # Python interruption and process death must leave original bytes recoverable.
+        record["pid"] = None
+        _write_recovery(journal, record)
+        raise
     finally:
         if cleanup_stage_dir:
             try:
                 shutil.rmtree(stage_dir)
+                journal.unlink()
             except Exception:
                 pass
 

@@ -144,6 +144,9 @@ def main() -> int:
         input_dir.mkdir()
         (input_dir / "note.txt").write_text("demo\n", encoding="utf-8")
         (input_dir / "sample.bin").write_bytes(b"\x00\x01\x02")
+        pasted_source = tmp_path / "pasted note.txt"
+        pasted_source.write_text("Pasted source payload.\n", encoding="utf-8")
+        pasted_out = tmp_path / "pasted-out"
 
         cases = [
             (
@@ -175,8 +178,31 @@ def main() -> int:
                     ],
                     "required_substrings": [
                         "authored sources // stage items for next assemble",
-                        "drop zone // drop files and folders",
-                        "drop files / folders here",
+                        "import // paste paths or use the watch folder",
+                        "drop into watch folder",
+                    ],
+                },
+            ),
+            (
+                "calm-pasted-source-assemble-verify",
+                {
+                    "argv": list(BASE_CMD),
+                    "actions": [
+                        ("Help: start here", b"j"),
+                        ("START //", b"j"),
+                        ("AUTHORED SOURCES //", b"p"),
+                        (
+                            "Editing import files or folders",
+                            (str(pasted_source).replace(" ", "\\ ") + "\n").encode("utf-8"),
+                        ),
+                        ("Text source added: pasted note.txt", b"\n"),
+                        ("4. Enter -> review and assemble", b"o"),
+                        ("confirm what will be written", b"\n"),
+                        ("Editing choose output folder", (str(pasted_out) + "\n").encode("utf-8")),
+                        ("Save folder updated", b"jjjjj\n"),
+                        ("RESULT: pack written successfully.", b"j\n"),
+                        ("RESULT: pack is self-consistent.", b"q"),
+                        ("Quit and discard", b"y\n"),
                     ],
                 },
             ),
@@ -224,6 +250,13 @@ def main() -> int:
         ]
         for name, cfg in cases:
             _run_case(name, **cfg)
+        pack_dirs = [p for p in pasted_out.iterdir() if p.is_dir()]
+        if len(pack_dirs) != 1:
+            raise AssertionError("pasted source did not produce one pack")
+        payloads = list((pack_dirs[0] / "payload" / "text").glob("*.txt"))
+        if len(payloads) != 1 or payloads[0].read_text(encoding="utf-8") != pasted_source.read_text(encoding="utf-8"):
+            raise AssertionError("pasted source payload does not match the original")
+        print("ok: pasted source payload readback")
     return 0
 
 

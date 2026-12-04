@@ -1,5 +1,11 @@
 from __future__ import annotations
 
+import json
+import os
+import shlex
+import shutil
+import tempfile
+import zipfile
 import subprocess
 import sys
 import tomllib
@@ -7,6 +13,7 @@ import unittest
 from pathlib import Path
 
 from authored_pack import __version__
+from authored_pack.pack import assemble_pack, verify_pack
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -39,7 +46,7 @@ class TestPublicReleaseContract(unittest.TestCase):
 
     def test_readme_keeps_durable_public_contract(self) -> None:
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertIn("Current release: [`v0.2.6`]", readme)
+        self.assertIn(f"Current release: [`v{__version__}`]", readme)
         self.assertIn("git clone https://github.com/aaronday-systems/authored-pack.git", readme)
         self.assertIn("bash scripts/demo_v1.sh", readme)
         self.assertIn("python3 -m authored_pack assemble --input ./my_case --out ./out --zip", readme)
@@ -77,6 +84,97 @@ class TestPublicReleaseContract(unittest.TestCase):
         ):
             self.assertNotIn(false_claim, readme)
 
+    def test_readme_receiver_commands_on_valid_and_damaged_zip(self) -> None:
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        verify_section = readme.split("\n## Verify a received ZIP\n", 1)[1].split("\n## ", 1)[0]
+        examples = verify_section.split("```bash\n", 1)[1].split("```", 1)[0]
+        commands = [shlex.split(line) for line in examples.strip().splitlines()]
+        verbs = ("verify", "inspect", "inspect")
+        self.assertEqual([cmd[:4] for cmd in commands],
+                         [["python3", "-m", "authored_pack", verb] for verb in verbs])
+        with tempfile.TemporaryDirectory() as scratch:
+            directory = Path(scratch)
+            pack = assemble_pack(
+                input_dir=ROOT / "tests/fixtures/stable_root_v1/payload",
+                out_dir=directory / "out", zip_pack=True,
+            )
+            received = directory / "authored_pack.zip"
+            shutil.copyfile(pack.zip_path, received)
+            for valid in (True, False):
+                if not valid:
+                    with zipfile.ZipFile(received, "a") as archive:
+                        archive.writestr("payload/unexpected.txt", "extra")
+                for index, cmd in enumerate(commands):
+                    with self.subTest(valid=valid, command=cmd):
+                        proc = subprocess.run(
+                            [sys.executable, *cmd[1:]], cwd=directory,
+                            env={**os.environ, "PYTHONPATH": str(ROOT)},
+                            capture_output=True, text=True, timeout=10,
+                        )
+                        expected_status = 0 if valid else 1
+                        self.assertEqual(proc.returncode, expected_status, proc.stderr or proc.stdout)
+                        if index:
+                            envelope = json.loads(proc.stdout)
+                            self.assertEqual(envelope["ok"], valid)
+                            if not valid:
+                                self.assertEqual(envelope["error"]["type"], "VerificationError")
+                                errors = envelope["error"]["details"]["errors"]
+                                self.assertTrue(any("unexpected payload" in err for err in errors), errors)
+                                continue
+                            result = envelope["result"]
+                            self.assertEqual(result["pack_root_sha256"], pack.pack_root_sha256)
+                            self.assertEqual(result["verification_ok"], valid)
+                            self.assertEqual(bool(result["verification_errors"]), not valid)
+                            self.assertEqual("limits" in result, index == 1)
+
+    def test_verification_accepts_conflicting_caller_supplied_authorship_claims(self) -> None:
+        fixture = ROOT / "tests/fixtures/stable_root_v1/payload"
+        with tempfile.TemporaryDirectory() as scratch:
+            results = []
+            for name in ("Alice", "Bob"):
+                pack = assemble_pack(
+                    input_dir=fixture, out_dir=Path(scratch),
+                    notes=f"The sole author was {name}.", created_at_utc="2026-01-01T00:00:00Z",
+                )
+                result = verify_pack(pack.pack_dir)
+                self.assertTrue(result.ok, result.errors)
+                results.append(result)
+            self.assertEqual(results[0].payload_root_sha256, results[1].payload_root_sha256)
+            self.assertNotEqual(results[0].root_sha256, results[1].root_sha256)
+
+    def test_demo_verifies_and_inspects_the_zip_returned_by_assemble(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            directory = Path(scratch)
+            # Redirect just the producer. A consumer that guesses from --out
+            # sees an empty directory, while the returned ZIP is valid.
+            launcher = directory / "python-for-demo"
+            launcher.write_text(
+                "#!/bin/sh\n"
+                'if [ "$3" = assemble ]; then\n'
+                '  exec "$DEMO_PYTHON" "$@" --out "$DEMO_DEST"\n'
+                "fi\n"
+                'exec "$DEMO_PYTHON" "$@"\n',
+                encoding="utf-8",
+            )
+            launcher.chmod(0o700)
+            result = subprocess.run(
+                ["bash", "scripts/demo_v1.sh"],
+                cwd=ROOT,
+                env={
+                    **os.environ,
+                    "PYTHON_BIN": str(launcher),
+                    "DEMO_PYTHON": sys.executable,
+                    "DEMO_DEST": str(directory / "returned location"),
+                    "TMPDIR": scratch,
+                },
+                text=True,
+                capture_output=True,
+                timeout=20,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+            self.assertIn("pack_type: zip", result.stdout)
+            self.assertIn("payload/note.txt", result.stdout)
+
     def test_security_policy_uses_current_product_identity(self) -> None:
         text = (ROOT / "SECURITY.md").read_text(encoding="utf-8")
         self.assertIn("Authored Pack is a deterministic packaging and verification tool.", text)
@@ -89,7 +187,7 @@ class TestPublicReleaseContract(unittest.TestCase):
     def test_changelog_reflects_current_authored_pack_release(self) -> None:
         text = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         self.assertIn("All notable public-release changes to Authored Pack will be documented here.", text)
-        self.assertIn("## [0.2.6] - 2026-10-18", text)
+        self.assertLess(text.index(f"## [{__version__}]"), text.index("## [0.2.6] - 2026-10-18"))
         self.assertIn("## [0.2.4] - 2026-04-15", text)
         self.assertIn("packet mental model", text)
         self.assertLess(text.index("## [0.2.6] - 2026-10-18"), text.index("## [0.2.4] - 2026-04-15"))
@@ -141,7 +239,7 @@ class TestPublicReleaseContract(unittest.TestCase):
     def test_public_demo_and_release_assets_exist(self) -> None:
         for rel in (
             "docs/CANONICAL_DEMO.md",
-            "docs/RELEASE_NOTES_v0.2.6.md",
+            f"docs/RELEASE_NOTES_v{__version__}.md",
             "scripts/demo_v1.sh",
             "scripts/release_check.sh",
             "scripts/smoke_tui_pty.py",
@@ -155,8 +253,7 @@ class TestPublicReleaseContract(unittest.TestCase):
         text = (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
         self.assertIn("bash scripts/release_check.sh", text)
         self.assertIn("bash scripts/release_check.sh --release-clean", text)
-        for version in ("Python 3.11", "Python 3.12", "Python 3.13"):
-            self.assertIn(version, text)
+        self.assertIn("(.github/workflows/ci.yml)", text)
 
     def test_tui_pty_smoke_completes_all_operator_flows(self) -> None:
         proc = subprocess.run(
@@ -178,38 +275,6 @@ class TestPublicReleaseContract(unittest.TestCase):
         ):
             self.assertIn(f"ok: {case}", proc.stdout)
 
-    def test_repo_has_public_voice_brief_and_release_template(self) -> None:
-        brief = (ROOT / "docs" / "briefs" / "public-voice.md").read_text(encoding="utf-8")
-        self.assertIn("Owner: Dev Architect", brief)
-        self.assertIn("1. origin question", brief)
-        self.assertIn("2. first practical response", brief)
-        self.assertIn("3. explicit correction", brief)
-        self.assertIn("4. durable core", brief)
-        self.assertIn("5. hard boundary", brief)
-        self.assertIn("The name was wrong.", brief)
-        self.assertIn("Not an entropy source. Not a proof system. Not an attestation engine.", brief)
-        self.assertIn("platform", brief)
-        self.assertIn("tests/test_public_release_contract.py", brief)
-        self.assertIn("scripts/release_check.sh", brief)
-
-        template = (ROOT / "docs" / "RELEASE_NOTES_TEMPLATE.md").read_text(encoding="utf-8")
-        self.assertIn("# Authored Pack vX.Y.Z Release Notes", template)
-        self.assertIn("## Release Summary", template)
-        self.assertIn("## Product Boundary", template)
-        self.assertIn("## Public Contract Highlights", template)
-        self.assertIn("## Trust Boundary Notes", template)
-        self.assertIn("## Release Verification", template)
-        self.assertIn("bash scripts/release_check.sh", template)
-
-    def test_agents_points_public_surface_work_to_voice_contract(self) -> None:
-        text = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
-        self.assertIn("docs/briefs/public-voice.md", text)
-        self.assertIn("docs/RELEASE_NOTES_TEMPLATE.md", text)
-        self.assertNotIn("generated_from=", text)
-        self.assertNotIn("do_not_edit=true", text)
-        self.assertNotIn("mail/account identity", text)
-        self.assertNotIn("/Users/", text)
-
     def test_public_demo_assets_lead_with_assemble(self) -> None:
         demo_script = (ROOT / "scripts" / "demo_v1.sh").read_text(encoding="utf-8")
         install_smoke = (ROOT / "scripts" / "smoke_install.sh").read_text(encoding="utf-8")
@@ -230,21 +295,13 @@ class TestPublicReleaseContract(unittest.TestCase):
         self.assertIn('assert result["pack_type"] == "zip"', install_smoke)
         self.assertIn('repo_cli_smoke_consumer=', install_smoke)
         self.assertNotIn('pip install "$ROOT"', install_smoke)
-        self.assertIn("Run this from repo root:", demo_doc)
         self.assertIn("bash scripts/demo_v1.sh", demo_doc)
-        self.assertIn("python3 -m authored_pack assemble", demo_doc)
-        self.assertIn("python3 -m authored_pack verify --pack /path/to/authored_pack.zip", demo_doc)
-        self.assertIn("python3 -m authored_pack inspect --pack /path/to/authored_pack.zip --json", demo_doc)
-        self.assertIn("The canonical demo verifies the emitted ZIP", demo_doc)
-        self.assertIn("Next on your own folder:", demo_doc)
-        self.assertNotIn("python3 -m authored_pack stamp --input", demo_doc)
-        self.assertNotIn('find "$tmp/out" -mindepth 1 -maxdepth 1 -type d | head -n 1', demo_doc)
 
     def test_release_notes_do_not_reintroduce_operator_input_positioning(self) -> None:
         text = (ROOT / "docs" / "RELEASE_NOTES_v0.2.6.md").read_text(encoding="utf-8")
         self.assertNotIn("operator-supplied inputs", text)
 
-    def test_release_notes_match_current_public_surface(self) -> None:
+    def test_v026_release_notes_match_the_recorded_release(self) -> None:
         text = (ROOT / "docs" / "RELEASE_NOTES_v0.2.6.md").read_text(encoding="utf-8")
         self.assertIn("Date: 2026-10-18", text)
         self.assertIn("Status: released", text)

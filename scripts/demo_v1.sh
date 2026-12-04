@@ -14,10 +14,14 @@ printf '\x00\x01\x02' > "$input_dir/sample.bin"
 
 printf 'demo_dir=%s\n' "$tmp_root"
 printf '\n[1/3] assemble\n'
-"$python_bin" -m authored_pack assemble --input "$input_dir" --out "$out_dir" --zip
-
-pack_dir="$(find "$out_dir" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
-zip_path="$pack_dir/authored_pack.zip"
+assemble_json="$("$python_bin" -m authored_pack assemble --input "$input_dir" --out "$out_dir" --zip --json)"
+"$python_bin" -c '
+import json, sys
+result = json.load(sys.stdin)["result"]
+for field in ("pack_dir", "pack_root_sha256", "payload_root_sha256", "zip_path"):
+    print(f"{field}: {result[field]}")
+' <<< "$assemble_json"
+zip_path="$("$python_bin" -c 'import json, sys; print(json.load(sys.stdin)["result"]["zip_path"])' <<< "$assemble_json")"
 
 printf '\n[2/3] verify zip\n'
 "$python_bin" -m authored_pack verify --pack "$zip_path"
